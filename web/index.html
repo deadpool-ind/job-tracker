@@ -1,0 +1,39 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scout · Job search assistant</title><link rel="stylesheet" href="/static/style.css"><script defer src="/static/app.js"></script></head>
+<body>
+<aside id="side">
+<div class="brand"><svg width="34" height="34" viewBox="0 0 36 36"><circle cx="18" cy="18" r="17" fill="#176351"/><path d="M27 8 21 21 8 28 14 14Z" fill="#fafbf3"/><path d="m8 28 6-14 7 7Z" fill="#98ceaf"/><circle cx="17.6" cy="17.6" r="2.2" fill="#176351"/></svg>Scout<button class="icon" id="collapse" data-icon="panel" aria-label="Hide sidebar"></button></div>
+<button id="new" data-icon="plus">New chat</button>
+<button id="personalized" data-icon="brief">Personalized jobs <span id="count"></span></button>
+<button class="profile" data-icon="user">My profile</button>
+<div class="rule"></div><div class="label">Recent chats</div><div id="recent"></div>
+<div class="bottom"><span class="dot"></span><div><b>Qwen3.5 4B</b><small>Local model</small></div></div>
+</aside><div id="shade"></div>
+<main><header><button id="open" class="icon" data-icon="panel" aria-label="Open sidebar"></button><strong id="title">Job search assistant</strong><button id="edit" class="profile" data-icon="file">Add résumé</button></header>
+<div id="scroll"><section id="welcome">
+<img src="/static/landscape.svg" alt="">
+<h1>What’s your next move?</h1>
+<p>I’m Scout, your personal job search assistant.</p>
+<div class="cards">
+<button data-action="Fetch the latest jobs"><span data-icon="search"></span><b>Find fresh jobs</b><small>Search the last 24 hours</small></button>
+<button data-action="Rank jobs for my profile"><span data-icon="spark"></span><b>Find my matches</b><small>Rank jobs by résumé fit</small></button>
+<button id="review"><span data-icon="bookmark"></span><b>Review matches</b><small>View personalized jobs</small></button>
+</div></section>
+<section id="thread" hidden></section><section id="library" hidden><h2>Personalized jobs</h2><input id="filter" type="search" placeholder="Search titles, companies or locations" aria-label="Search personalized jobs"><p id="summary"></p><button id="rank" data-action="Rank jobs for my profile" data-icon="spark">Personalize jobs</button><div id="results"></div><button id="more">Show more</button></section>
+</div>
+<footer><form id="compose"><textarea id="message" rows="1" maxlength="3000" aria-label="Message Scout" placeholder="Ask Scout about jobs, roles, or your best matches…"></textarea>
+<div><button type="button" class="icon profile" data-icon="clip" title="Attach résumé" aria-label="Attach résumé"></button><button type="button" id="stop" hidden>Stop task</button><button id="send" class="icon" data-icon="send" aria-label="Send message"></button></div></form>
+<small>Scout can make mistakes. Check job details before applying.</small></footer>
+</main>
+<dialog id="dialog"><form id="preferences">
+<button type="button" class="icon" id="close" data-icon="close" aria-label="Close"></button>
+<h2>My profile</h2><p>Use commas to separate multiple preferences.</p>
+<label>Résumé <small id="filename"></small><input type="file" name="resume" accept=".txt,.pdf,.docx,.md"></label>
+<label>Preferred roles<input name="roles" placeholder="AI Engineer, Backend Developer"></label>
+<label>Locations<input name="locations" placeholder="London, Remote"></label>
+<label>Skills<input name="skills" placeholder="Python, Google ADK"></label>
+<label>Exclude<input name="exclude" placeholder="Intern, Staff"></label>
+<small>Kept in memory for this page session. Matching sends résumé text to your configured model for each listing.</small>
+<p id="error" role="alert"></p><button id="save">Use profile</button>
+</form></dialog>
+</body></html>
