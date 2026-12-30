@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 import job_agent as jobs
 import supervisor as sup
-from personalized_agent import choices, read_resume
+from personalized_agent import ExtractionError, choices, read_resume
 
 WEB = Path(__file__).with_name("web")
 FIELDS = ("roles", "locations", "skills", "exclude")
@@ -136,14 +136,15 @@ def read(path, default):
 
 
 def compact(job):
-    return {key: job.get(key) for key in ("title", "company", "board", "location", "jobUrl", "applyUrl", "publishedAt")}
+    return {key: job.get(key) for key in ("title", "company", "board", "location", "jobUrl", "applyUrl", "publishedAt", "firstSeenAt", "freshnessBasis")}
 
 
 @app.get("/api/state")
 async def state(request: Request):
     session = request.state.session
     agent = session.agent.personalizer if session.agent else None
-    matches = [dict(**compact(job), assessment=a.model_dump()) for a, job in agent.matches] if agent else []
+    matches = [dict(**compact(job), rank=i, assessment=a.model_dump())
+               for i, (a, job) in enumerate(agent.matches, 1)] if agent else []
     return dict(fetched_at=jobs.last_fetch(), jobs=matches, ranked_at=session.ranked_at,
                 unscored=agent.unscored if agent else 0,
                 profile={k: getattr(agent, k, []) for k in FIELDS}, resume=session.filename)
@@ -164,16 +165,15 @@ async def save_profile(request: Request):
             if path.suffix.lower() not in {".txt", ".md", ".pdf", ".docx"} or upload.size > 10_000_000:
                 raise HTTPException(400, "Choose a PDF, DOCX, TXT or Markdown file under 10 MB.")
             try:
-                agent.resume = await asyncio.to_thread(read_resume, path, await upload.read())
+                agent.set_resume(await asyncio.to_thread(read_resume, path, await upload.read()))
             except Exception:
                 raise HTTPException(400, "Upload a readable, text-based résumé.")
             session.filename = path.name
-        if not agent.resume:
+        if not agent.has_resume:
             raise HTTPException(400, "Choose a résumé first.")
         for key in FIELDS:
             setattr(agent, key, choices(form.get(key, "")))
-        agent.matches = []
-        agent.unscored = 0
+        agent.clear_ranking()
         session.ranked_at = None
         return {"ok": True}
 
@@ -199,6 +199,8 @@ async def stop(ref: TaskRef, request: Request):
 class Message(TaskRef):
     session: str = Field(pattern=r"^[a-zA-Z0-9-]{1,64}$")
     text: str = Field(min_length=1, max_length=3000)
+    detail_rank: int | None = Field(default=None, ge=1)
+    ranked_at: datetime | None = None
 
 
 @app.post("/api/chat")
@@ -222,7 +224,15 @@ async def chat(msg: Message, request: Request):
             return {"text": "Task stopped.", "stopped": True}
         except (TimeoutError, httpx.TimeoutException):
             event("chat.timeout", logging.ERROR, **session.status)
-            raise HTTPException(504, "Qwen timed out after 5 minutes. Try restarting with MODEL_BATCH_SIZE=1 and RANKING_WORKERS=1.") from None
+            raise HTTPException(504, "Qwen timed out. Try restarting with MODEL_BATCH_SIZE=1 and RANKING_WORKERS=1.") from None
+        except httpx.HTTPError as exc:
+            code = getattr(getattr(exc, "response", None), "status_code", None)
+            event("chat.model_failed", logging.ERROR, error=type(exc).__name__, status=code, **session.status)
+            reason = f"HTTP {code}" if code else "connection failure"
+            raise HTTPException(502, f"Qwen request failed during {session.status['stage']} ({reason}).") from None
+        except ExtractionError as exc:
+            event("resume.invalid", logging.WARNING)
+            raise HTTPException(502, str(exc)) from None
         except HTTPException:
             raise
         except Exception as exc:
@@ -237,6 +247,21 @@ async def chat(msg: Message, request: Request):
 
 async def respond(msg, session):
     agent = session.agent
+    rank = msg.detail_rank or sup.detail_rank(msg.text)
+    if rank is not None and agent:
+        session.status["stage"] = "explaining"
+        if msg.detail_rank and (not session.ranked_at or msg.ranked_at != session.ranked_at):
+            raise HTTPException(409, "These rankings changed. Reopen Personalized jobs.")
+        personalizer = agent.personalizer
+        if not 1 <= rank <= len(personalizer.matches):
+            return dict(text="Choose a match number from Personalized jobs.", personalized=True)
+        try:
+            detail = await personalizer.explain(rank)
+        except ValueError:
+            raise HTTPException(502, "Could not generate details. Try again.") from None
+        assessment, job = personalizer.matches[rank - 1]
+        return dict(text=f"#{rank} {job['title']} · {assessment.overall_score}/100",
+                    explanation=detail.model_dump(), assessment=assessment.model_dump())
     actions = {"Show my saved jobs": "saved", "Fetch the latest jobs": "fetch",
                "Rank jobs for my profile": "personalize"}
     action = actions.get(msg.text)
@@ -264,13 +289,16 @@ async def respond(msg, session):
         listings = read(jobs.SNAPSHOT, [])
         if not listings:
             return dict(text="Fetch jobs first so I have listings to evaluate.")
-        if agent and not agent.personalizer.resume:
+        if agent and not agent.personalizer.has_resume:
             return dict(text="Add your résumé and preferred roles to start matching.", profile=True, retry=True)
         if agent:
             with timed("personalization", listings=len(listings)):
                 await sup.ask(agent.ranking, msg.text, msg.session)
             session.ranked_at = datetime.now(timezone.utc)
-            return dict(text="Personalization is complete. Check the Personalized jobs tab.", personalized=True)
+            missed = agent.personalizer.unscored
+            message = (f"Partial results. {missed} of {len(listings)} jobs were not scored."
+                       if missed else "Personalization is complete.")
+            return dict(text=message + " Check the Personalized jobs tab.", personalized=True)
     if not agent:
         return dict(text="Set MODEL_URL and API_KEY and restart Scout to enable Qwen chat.")
     return dict(text="I can fetch new jobs, show personalized jobs, or rank them against your résumé.")

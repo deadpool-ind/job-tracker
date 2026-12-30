@@ -1,5 +1,8 @@
 """Shared non-streaming /generate transport for ADK and job scoring."""
 import json
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from uuid import uuid4
 import os
 from pathlib import Path
 
@@ -30,32 +33,72 @@ def model_client():
                              headers={AUTH_HEADER: os.environ["API_KEY"]}, timeout=300)
 
 
-async def generate(client, prompt, max_tokens=256):
+_ranking = ContextVar("ranking_prefix", default=None)
+
+
+@asynccontextmanager
+async def ranking_prefix(client, prefix):
+    """Share one ephemeral cache namespace across this run's async workers."""
+    enabled = os.getenv("PROMPT_CACHE", "1").strip().lower() not in {"0", "false", "off"}
+    scope = {"id": uuid4().hex, "prefix": prefix, "sent": False} if enabled else None
+    token = _ranking.set(scope)
+    try:
+        yield
+    finally:
+        _ranking.reset(token)
+        if scope and scope["sent"]:
+            url = client.base_url
+            path = url.path.rstrip("/") + "/clear-prefix"
+            try:
+                response = await client.post(url.copy_with(path=path),
+                                             json={"scope": scope["id"]}, timeout=3)
+                response.raise_for_status()
+            except httpx.HTTPError:
+                event("prefix.release_failed")
+
+
+class ModelText(str):
+    def __new__(cls, text, finish_reason):
+        result = super().__new__(cls, text)
+        result.finish_reason = finish_reason
+        return result
+
+
+async def generate(client, prompt, max_tokens=256, *, schema=None):
     event("model.generate.start", prompt_chars=len(prompt), max_tokens=max_tokens)
     with timed("model.generate"):
-        return await _generate(client, prompt, max_tokens)
+        return await _generate(client, prompt, max_tokens, schema)
 
 
-async def _generate(client, prompt, max_tokens):
+async def _generate(client, prompt, max_tokens, schema):
     url = client.base_url
-    response = await client.post(url.copy_with(path=url.path.rstrip("/")), json={"prompt": prompt, "max_tokens": max_tokens, "enable_thinking": False})
+    payload = {"prompt": prompt, "max_tokens": max_tokens, "enable_thinking": False}
+    if schema is not None:
+        payload["response_schema"] = schema
+    scope = _ranking.get()
+    if scope and prompt.startswith(scope["prefix"]):
+        payload.update(prefix_scope=scope["id"], prefix_chars=len(scope["prefix"]))
+        scope["sent"] = True
+    response = await client.post(url.copy_with(path=url.path.rstrip("/")), json=payload)
     response.raise_for_status()
     try:
         data = response.json()
     except ValueError:
         data = response.text
+    finish = None
     if isinstance(data, dict):
-        if "scores" in data:
-            return json.dumps(data)
+        if data.get("finish_reason") in ("stop", "length", "cancelled"):
+            finish = data["finish_reason"]
+            event("model.finish", reason=finish, max_tokens=max_tokens)
         for field in ("response", "generated_text", "text", "output", "result"):
             if field in data:
                 data = data[field]
                 break
-        if isinstance(data, dict) and "scores" in data:
-            return json.dumps(data)
-    if not isinstance(data, str) or not data.strip():
+        if isinstance(data, dict):
+            data = json.dumps(data)
+    if not isinstance(data, str) or (not data.strip() and schema is None):
         raise ValueError("Expected generated text from /generate.")
-    return data.strip()
+    return ModelText(data.strip(), finish)
 
 
 class GemmaModel(BaseLlm):

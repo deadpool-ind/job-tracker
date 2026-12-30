@@ -35,11 +35,15 @@ def search_jobs(query: str, jobs=None) -> dict:
 
 
 def save_snapshot(jobs):
-    with TemporaryDirectory(dir=SNAPSHOT.parent) as folder:
-        temp = Path(folder) / SNAPSHOT.name
+    save_json(SNAPSHOT, jobs)
+
+
+def save_json(path, jobs):
+    with TemporaryDirectory(dir=path.parent) as folder:
+        temp = Path(folder) / path.name
         temp.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
         check_stopped()
-        temp.replace(SNAPSHOT)
+        temp.replace(path)
 
 
 def last_fetch():
@@ -70,12 +74,28 @@ def fetch_jobs(query: str, *, save=True) -> dict:
         return {"error": f"Cannot load sources.json: {error}"}
     if not boards:
         return {"error": "No sources configured in sources.json."}
-    jobs, failed = collect(boards)
+    index = SNAPSHOT.with_suffix(".first_seen.json")
+    first_seen = {}
+    if save and index.exists():
+        try:
+            first_seen = json.loads(index.read_text(encoding="utf-8"))
+            if not isinstance(first_seen, dict) or not all(
+                datetime.fromisoformat(v).tzinfo for v in first_seen.values()
+            ):
+                raise ValueError()
+        except (OSError, TypeError, ValueError):
+            return {"error": "Cannot read the undated job discovery index."}
+    if save:
+        jobs, failed = collect(boards, first_seen=first_seen)
+    else:
+        jobs, failed = collect(boards)
     if failed and not jobs:
         return {"error": "Some sources failed and no fresh listings were retrieved."}
     result = search_jobs(query, jobs)
     if save:
         save_snapshot(jobs)
+        if first_seen:
+            save_json(index, first_seen)
         result["saved"] = len(jobs)
         result["fetched_at"] = last_fetch().isoformat()
     if failed:

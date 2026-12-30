@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import AsyncExitStack
 import json
+import re
 from pathlib import Path
 
 from google.adk.runners import InMemoryRunner
@@ -17,6 +18,20 @@ personalize = rank saved jobs by fit, recommend roles or refine recommendations
 profile = change career preferences or resume
 help = unrelated, unclear or asking for help
 Never answer the question yourself."""
+
+
+def detail_rank(request):
+    """Resolve explicit references to a numbered result in the latest ranking."""
+    text = request.casefold()
+    if not re.search(r"\b(explain|details?|why|breakdown)\b", text):
+        return None
+    number = re.search(r"(?:#|\b(?:job|match|rank|result|number|position|explain)\s*#?)\s*(\d+)\b", text)
+    if number:
+        return int(number[1])
+    for word, rank in (("first", 1), ("top", 1), ("best", 1), ("second", 2), ("third", 3)):
+        if re.search(rf"\b{word} (?:job|match|result)\b", text):
+            return rank
+    return None
 
 
 def profile_data():
@@ -40,8 +55,7 @@ def load_profile(agent):
     except Exception as error:
         print(f"Cannot read résumé. {error}. Use /profile to change it.")
         return False
-    agent.matches = []
-    agent.resume = resume
+    agent.set_resume(resume)
     for field in ("roles", "locations", "skills", "exclude"):
         setattr(agent, field, data[field])
     return True
@@ -69,14 +83,18 @@ class Supervisor:
 
     async def handle(self, request):
         if request == "/forget":
-            self.personalizer.matches = []
-            self.personalizer.resume = ""
+            self.personalizer.set_resume("")
             for field in ("roles", "locations", "skills", "exclude"):
                 setattr(self.personalizer, field, [])
             for runner in (self.router, self.jobs, self.ranking):
                 await runner.session_service.delete_session(
                     app_name=runner.app_name, user_id="debug_user_id", session_id="debug_session_id")
             print("Cleared profile and conversation history.")
+            return
+        rank = detail_rank(request)
+        if rank is not None:
+            explanation = await self.personalizer.explain(rank)
+            print(explanation.model_dump_json(indent=2))
             return
         if request == "/profile":
             action = "profile"
@@ -99,7 +117,7 @@ class Supervisor:
             if not isinstance(jobs, list) or not jobs:
                 print("No saved listings. Ask me to fetch jobs first.")
                 return
-            if not self.personalizer.resume and not load_profile(self.personalizer):
+            if not self.personalizer.has_resume and not load_profile(self.personalizer):
                 return
             print(await ask(self.ranking, request))
         else:

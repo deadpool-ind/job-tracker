@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import job_agent
 import supervisor
+from test.test_personalized_agent import sample_profile
 
 
 @patch("gemma.load_dotenv", lambda path: None)
@@ -38,10 +39,12 @@ class SupervisorTests(IsolatedAsyncioTestCase):
                   patch("job_agent.keywords", return_value=""),
                   patch("job_agent.collect", return_value=(jobs, False)) as collect,
                   patch("personalized_agent.model_client"),
+                  patch("personalized_agent.extract_resume", return_value=sample_profile()) as extract,
                   patch("personalized_agent.rank_jobs", return_value=[]) as rank,
                   patch("builtins.input", side_effect=answers), patch("builtins.print")):
                 await supervisor.main()
                 self.assertEqual(rank.await_count, 2)
+                self.assertEqual(extract.await_count, 1)
                 self.assertEqual(rank.await_args.args[1]["recent_requests"],
                                  ["personalize the jobs", "again"])
                 self.assertFalse(profile_path.exists())
@@ -52,15 +55,16 @@ class SupervisorTests(IsolatedAsyncioTestCase):
             listings, profile, _ = rank.await_args.args
             self.assertEqual(listings, jobs)
             self.assertEqual(profile["roles"], ["AI Engineer", "Backend Developer"])
-            self.assertEqual(profile["resume"], "Built APIs")
+            self.assertEqual(extract.await_count, 2)
+            self.assertEqual(profile["resume"], sample_profile().model_dump())
             self.assertEqual(profile["recent_requests"], ["rank again"])
 
     async def test_forget(self):
         async with AsyncExitStack() as stack:
             router = supervisor.Supervisor(stack)
-            router.personalizer.resume = "Private"
+            router.personalizer.extracted = sample_profile()
             await router.handle("/forget")
-            self.assertFalse(router.personalizer.resume)
+            self.assertFalse(router.personalizer.has_resume)
 
     async def test_failed_fetch_preserves_saved_jobs(self):
         with TemporaryDirectory() as folder:

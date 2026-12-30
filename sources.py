@@ -179,7 +179,8 @@ def akamai_jobs():
         if not isinstance(rows, list) or page.get("Offset") != offset:
             raise ValueError("unexpected Akamai page")
         for row in rows:
-            if date.fromisoformat(row["PostedDate"]) < oldest:
+            posted = row.get("PostedDate")
+            if posted and date.fromisoformat(posted[:10]) < oldest:
                 return {"jobs": jobs}
             ref = str(row["Id"])
             detail = oracle_item(f"Details?onlyData=true&finder=ById;Id={ref},siteNumber=CX_1")
@@ -187,7 +188,7 @@ def akamai_jobs():
             jobs.append(dict(id=ref, title=row["Title"], location=row.get("PrimaryLocation")
                              or "Unspecified", jobUrl=url, applyUrl=url, isListed=True,
                              description=detail.get("ExternalDescriptionStr"),
-                             publishedAt=detail.get("ExternalPostedStartDate")))
+                             publishedAt=detail.get("ExternalPostedStartDate") or posted))
         offset += len(rows)
         if not rows or offset >= page["TotalJobsCount"]:
             return {"jobs": jobs}

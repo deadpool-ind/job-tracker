@@ -48,6 +48,63 @@ async function refresh(){
  $('edit').lastChild.textContent=state.resume?'My résumé':'Add résumé'
  if(library)filter()
 }
+function showExplanation(host,assessment,detail){
+ host.replaceChildren(node('p',detail.reason))
+ for(const [name,items] of [
+  ['Strengths',detail.strengths],['Skill gaps',detail.skill_gaps],
+  ['Mandatory requirements',detail.mandatory_requirements.map(r=>r.requirement+' — '+r.status.replaceAll('_',' '))]
+ ]){
+  if(!items.length)continue
+  const list=node('ul','')
+  for(const item of items)list.append(node('li',item))
+  host.append(node('b',name),list)
+ }
+ const breakdown=node('details','')
+ breakdown.append(node('summary','Score breakdown'))
+ for(const [key,val] of Object.entries(assessment.scores)){
+  const row=node('div',key.replaceAll('_',' '),'rating')
+  row.append(node('strong',val===null?'N/A':val+'/5'))
+  breakdown.append(row)
+ }
+ host.append(breakdown)
+}
+
+async function viewDetails(job,button,host){
+ if(job.explanation){
+  host.hidden=!host.hidden
+  button.textContent=host.hidden?'View details':'Hide details'
+  button.setAttribute('aria-expanded',String(!host.hidden))
+  return
+ }
+ if(busy)return
+ const started=performance.now()
+ busy=button.disabled=$('send').disabled=true
+ runningTask=crypto.randomUUID()
+ $('stop').hidden=$('stop').disabled=false
+ $('stop').textContent='Stop task'
+ host.hidden=false
+ button.setAttribute('aria-expanded','true')
+ button.textContent='Generating…'
+ const tick=()=>{host.textContent='Explaining your match · '+duration(performance.now()-started)}
+ tick()
+ const clock=setInterval(tick,500)
+ try{
+  const reply=await api('chat',{session:'details',text:'View details',task_id:runningTask,
+    detail_rank:job.rank, ranked_at:state.ranked_at})
+  if(!reply.explanation)throw Error(reply.text)
+  job.explanation=reply.explanation
+  showExplanation(host,job.assessment,job.explanation)
+  host.append(node('small','Took '+duration(performance.now()-started),'duration'))
+ }catch(err){
+  host.textContent=err.message
+ }finally{
+  clearInterval(clock)
+  runningTask=null
+  $('stop').hidden=true
+  busy=button.disabled=$('send').disabled=false
+  button.textContent=job.explanation?'Hide details':'View details'
+ }
+}
 function jobCard(job){
  const card=node('article','','job')
  const link=node('a',job.title+' ↗')
@@ -56,14 +113,19 @@ function jobCard(job){
  card.append(link,node('p',[job.company||job.board,job.location].filter(Boolean).join(' · ')))
  const a=job.assessment
  if(a){
-  card.append(node('div',a.reason))
-  const detail=node('details','')
-  detail.append(node('summary',a.overall_score+'/100 · '+a.recommendation.toLowerCase().replaceAll('_',' ')+' · '+a.confidence+' confidence'))
-  if(a.best_matching_role)detail.append(node('p','Best role · '+a.best_matching_role))
-  for(const [key,val] of Object.entries(a.scores))detail.append(node('div',key.replaceAll('_',' ')+' — '+(val===null?'N/A':val+'/5')))
-  for(const key of ['strengths','skill_gaps'])if(a[key].length)detail.append(node('p',key.replace('_',' ')+' · '+a[key].join(' • ')))
-  for(const r of a.mandatory_requirements)detail.append(node('p',r.requirement+' — '+r.status))
-  card.append(detail)
+  const score=node('div','#'+job.rank+' · '+a.overall_score+'/100 · '+a.recommendation.toLowerCase().replaceAll('_',' ')+' · '+a.confidence+' confidence','score')
+  card.append(score)
+  if(a.best_matching_role)card.append(node('small','Best role · '+a.best_matching_role))
+  const host=node('div','','explanation')
+  host.id='details-'+job.rank
+  host.hidden=true
+  host.setAttribute('aria-live','polite')
+  if(job.explanation)showExplanation(host,a,job.explanation)
+  const button=node('button','View details','view')
+  button.setAttribute('aria-expanded','false')
+  button.setAttribute('aria-controls',host.id)
+  button.onclick=()=>viewDetails(job,button,host)
+  card.append(button,host)
  }
  if(job.applyUrl?.startsWith('https://')&&job.applyUrl!==job.jobUrl){
   const apply=link.cloneNode();apply.href=job.applyUrl;apply.textContent='Apply ↗';card.append(apply)
@@ -94,6 +156,11 @@ function render(){
  $('thread').replaceChildren()
  for(const msg of active?.messages||[]){
   const el=node('div',msg.text,msg.user?'user':'bot')
+  if(msg.explanation){
+   const host=node('div','','explanation')
+   showExplanation(host,msg.assessment,msg.explanation)
+   el.append(host)
+  }
   if(msg.personalized){
    const link=node('button','Open personalized jobs →','view')
    link.onclick=()=>show(null,true)
@@ -183,9 +250,9 @@ async function pollStatus(chat,task){
  try{
   const info=await api('progress')
   if(task!==runningTask||info.task_id!==task)return
-  const stages={routing:'Waiting for the intent router…',fetch:'Checking job sources…',personalize:'Preparing your profile…'}
+  const stages={explaining:'Explaining your match…',extracting:'Extracting your résumé profile…',routing:'Waiting for the intent router…',fetch:'Checking job sources…',personalize:'Preparing your profile…'}
   chat.status=info.stage==='ranking'
-    ? 'Ranking jobs · '+info.completed+' of '+info.total+' completed · '+info.active+' in progress'+(info.failed?' · '+info.failed+' failed':'')
+    ? 'Ranking jobs · '+info.completed+' of '+info.total+' completed · '+info.active+' active · '+info.pending+' pending'+(info.retrying?' · '+info.retrying+' retrying':'')+(info.failed?' · '+info.failed+' failed':'')
     : stages[info.stage]||'Working on your request…'
   if(chat===active&&$('taskStatus'))$('taskStatus').textContent=chat.status
  }catch{}

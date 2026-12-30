@@ -7,17 +7,19 @@ from tempfile import TemporaryDirectory
 import json
 import httpx
 from unittest.mock import patch
-from personalized_agent import PersonalizedJobAgent, rank_jobs
+from personalized_agent import PersonalizedJobAgent, rank_jobs, ResumeProfile, extract_resume, ExtractionError
 from scoring import validate_assessment, WEIGHTS
 from google.adk.runners import InMemoryRunner
 
 
+def sample_profile():
+    return ResumeProfile(skills=["SQL"], experience=["Built ETL"], projects=[],
+                         education=[], certifications=[])
+
+
 def assessment(title, rating):
-    return dict(job_title=title, best_matching_role="Python engineer",
-                overall_score=12, confidence="high", recommendation="POOR_MATCH",
-                scores=dict.fromkeys(WEIGHTS, rating), strengths=["Built ETL"],
-                skill_gaps=[], mandatory_requirements=[dict(requirement="Visa", status="UNKNOWN")],
-                reason="Relevant pipeline experience")
+    return dict(best_matching_role="Python engineer", confidence="high",
+                eligibility="UNKNOWN", scores=dict.fromkeys(WEIGHTS, rating))
 
 
 class RankingTests(unittest.IsolatedAsyncioTestCase):
@@ -27,7 +29,15 @@ class RankingTests(unittest.IsolatedAsyncioTestCase):
                 for t in ("Python engineer", "Developer", "Data specialist")]
         requests = []
         def respond(request):
+            if request.url.path.endswith("/clear-prefix"):
+                return httpx.Response(200, json={})
             payload = json.loads(request.content)
+            if payload["max_tokens"] == 512:
+                self.assertIn("original text", payload["prompt"])
+                return httpx.Response(200, json={"response": sample_profile().model_dump_json()})
+            self.assertEqual(payload["max_tokens"], 256)
+            self.assertNotIn("strengths", payload["prompt"])
+            self.assertNotIn("original text", payload["prompt"])
             requests.append(payload["prompt"])
             self.assertEqual(request.url.path, "/generate")
             answer = [json.dumps(assessment("Python engineer", 2)), "bad", "bad",
@@ -35,7 +45,7 @@ class RankingTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"response": answer})
 
         client = httpx.AsyncClient(base_url="http://localhost/generate", transport=httpx.MockTransport(respond))
-        agent = PersonalizedJobAgent(resume="Built ETL", roles=["Python engineer"],
+        agent = PersonalizedJobAgent(resume="original text", roles=["Python engineer"],
             locations=["London"], skills=["SQL"], exclude=["intern"], live=False, limit=1)
         runner = InMemoryRunner(agent=agent)
         try:
@@ -46,6 +56,8 @@ class RankingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await runner.close()
         self.assertEqual(len(requests), 4)
+        self.assertEqual(agent.resume, "")
+        self.assertEqual(agent.extracted, sample_profile())
         self.assertEqual(agent.unscored, 1)
         self.assertEqual([a.overall_score for a, _ in agent.matches], [100, 40])
         self.assertEqual(agent.matches[0][0].recommendation, "EXCELLENT_MATCH")
@@ -59,9 +71,33 @@ class RankingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('"overall_score": 40', output)
 
 
+    async def test_wrapped_profile(self):
+        wrapped = "```json\n" + sample_profile().model_dump_json() + "\n```"
+        with patch("personalized_agent.generate", return_value=wrapped):
+            self.assertEqual(await extract_resume(None, "private"), sample_profile())
+
+    @patch.dict("os.environ", RANKING_MAX_RETRIES="0")
+    async def test_timeout_keeps_completed_scores(self):
+        jobs = [{"title": "A"}, {"title": "B"}]
+        good = json.dumps(assessment("A", 4))
+        with patch("personalized_agent.generate", side_effect=[good, httpx.ReadTimeout("timeout")]):
+            results = await rank_jobs(jobs, {"roles": ["Python engineer"]}, None)
+            self.assertEqual([job["title"] for _, job in results], ["A"])
+        with patch("personalized_agent.generate", side_effect=httpx.ReadTimeout("timeout")):
+            with self.assertRaises(httpx.ReadTimeout):
+                await rank_jobs(jobs, {}, None)
+
+    async def test_invalid_profile(self):
+        for response in ("bad", "{}", json.dumps(dict.fromkeys(sample_profile().model_dump(), []))):
+            with patch("personalized_agent.generate", return_value=response):
+                with self.assertRaises(ExtractionError):
+                    await extract_resume(None, "private")
+
     async def test_server_without_schema(self):
         calls = []
         def respond(request):
+            if request.url.path.endswith("/clear-prefix"):
+                return httpx.Response(200, json={})
             calls.append(json.loads(request.content))
             return httpx.Response(200, json=assessment("Analyst", 4))
 

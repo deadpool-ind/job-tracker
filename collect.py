@@ -14,6 +14,20 @@ from urllib.parse import parse_qsl, urlsplit
 from sources import check_stopped, fetch, source_key
 
 
+def publication(value):
+    """Keep date precision. Only actual times are converted to UTC timestamps."""
+    if value is None or isinstance(value, str) and not value.strip():
+        return None, "first_seen"
+    value = value.strip()
+    parsed = datetime.fromisoformat(value)
+    if re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", value):
+        return parsed.date().isoformat(), "date"
+    basis = "timestamp" if parsed.tzinfo else "assumed_utc"
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds"), basis
+
+
 def normalize(board, payload, seen, kind="ashby"):
     if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
         raise ValueError("missing jobs array")
@@ -35,14 +49,12 @@ def normalize(board, payload, seen, kind="ashby"):
                 link = urlsplit(job[key])
                 if link.scheme != "https" or not link.hostname:
                     raise ValueError("invalid link")
-            published = datetime.fromisoformat(row["publishedAt"])
-            if published.tzinfo is None:
-                raise ValueError("missing timezone")
-        except (KeyError, AttributeError, TypeError, ValueError) as error:
+            published, basis = publication(row.get("publishedAt"))
+        except (KeyError, AttributeError, TypeError, ValueError, OverflowError) as error:
             event("posting.invalid", logging.WARNING, source=kind, error=type(error).__name__)
             continue
         yield dict(job, source=kind, board=board,
-                   publishedAt=published.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                   publishedAt=published, freshnessBasis=basis,
                    fetchedAt=seen)
 
 
@@ -56,7 +68,7 @@ def link_key(url):
 
 def unique_jobs(jobs):
     seen = set()
-    for job in sorted(jobs, key=lambda job: job["publishedAt"], reverse=True):
+    for job in sorted(jobs, key=lambda job: job["publishedAt"] or "", reverse=True):
         keys = {("id", job["source"], job["board"], job["id"]),
                 ("url", link_key(job["jobUrl"])), ("url", link_key(job["applyUrl"]))}
         duplicate = bool(keys & seen)
@@ -65,7 +77,26 @@ def unique_jobs(jobs):
             yield job
 
 
-def collect(boards, *, now=None):
+def fresh_jobs(jobs, end, first_seen):
+    end = end.astimezone(timezone.utc)
+    start = end - timedelta(hours=24)
+    for job in jobs:
+        published = job["publishedAt"]
+        if published is None:
+            # Match by board and stable job ID even when the application URL changes.
+            key = json.dumps([job["source"], job["board"], job["id"]], separators=(",", ":"))
+            job["firstSeenAt"] = first_seen.setdefault(key, job["fetchedAt"])
+            fresh = start <= datetime.fromisoformat(job["firstSeenAt"]) <= end
+        elif job["freshnessBasis"] == "date":
+            # Include either UTC calendar day intersecting the rolling window.
+            fresh = start.date().isoformat() <= published <= end.date().isoformat()
+        else:
+            fresh = start <= datetime.fromisoformat(published) <= end
+        if fresh:
+            yield job
+
+
+def collect(boards, *, now=None, first_seen=None):
     jobs = []
     failed = False
     visited = set()
@@ -81,15 +112,13 @@ def collect(boards, *, now=None):
             kind, board = key
             before = len(jobs)
             payload = fetch(key)
-            jobs.extend(normalize(board, payload, datetime.now(timezone.utc).isoformat(), kind))
+            jobs.extend(normalize(board, payload, (now or datetime.now(timezone.utc)).isoformat(), kind))
             event("source.complete", index=position, source=kind, count=len(jobs)-before, duration_ms=elapsed(started))
         except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as error:
             event("source.failed", logging.WARNING, index=position, source=kind, error=type(error).__name__, duration_ms=elapsed(started))
             failed = True
     end = now if now is not None else datetime.now(timezone.utc)
-    start = end - timedelta(hours=24)
-    jobs = [job for job in jobs
-            if start <= datetime.fromisoformat(job["publishedAt"]) <= end]
+    jobs = fresh_jobs(jobs, end, first_seen if first_seen is not None else {})
     return list(unique_jobs(jobs)), failed
 
 

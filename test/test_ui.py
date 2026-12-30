@@ -6,7 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 
-from test.test_personalized_agent import assessment
+from test.test_personalized_agent import assessment, sample_profile
 from ui import app
 
 
@@ -23,7 +23,8 @@ class InterfaceTests(TestCase):
                   patch("job_agent.SNAPSHOT", snapshot), patch("personalized_agent.SNAPSHOT", snapshot),
                   patch("job_agent.collect", return_value=([listing], False)),
                   patch("gemma.generate", return_value="personalize"),
-                  patch("personalized_agent.generate", return_value=json.dumps(assessment("Analyst", 4))),
+                  patch("personalized_agent.extract_resume", return_value=sample_profile()) as extract,
+                  patch("personalized_agent.generate", return_value=json.dumps(assessment("Analyst", 4))) as generate,
                   TestClient(app, base_url="http://localhost") as client):
                 self.assertEqual(client.get("/api/state").status_code, 403)
                 client.headers.update({"X-Scout":"1", "X-Session":"page1"})
@@ -45,6 +46,37 @@ class InterfaceTests(TestCase):
                 self.assertNotIn("jobs", reply)
                 self.assertTrue(reply["personalized"])
                 self.assertIn("Personalized jobs", reply["text"])
+                self.assertEqual(extract.await_count, 1)
+                self.assertEqual(generate.await_count, 1)
+                first = client.get("/api/state").json()
+                self.assertNotIn("reason", first["jobs"][0]["assessment"])
+                self.assertNotIn("strengths", first["jobs"][0]["assessment"])
+                button = dict(session="details", text="View details", detail_rank=1,
+                              ranked_at=first["ranked_at"])
+                explanation = dict(reason="ETL experience matches", strengths=["SQL"],
+                                   skill_gaps=[], mandatory_requirements=[])
+                generate.return_value = json.dumps(explanation)
+                details = client.post("/api/chat", json=button).json()
+                self.assertEqual(details["explanation"], explanation)
+                self.assertEqual(details["assessment"]["overall_score"], 80)
+                self.assertEqual(generate.await_count, 2)
+                self.assertEqual(send("Explain match #1")["explanation"], explanation)
+                self.assertEqual(generate.await_count, 2)
+                self.assertNotIn("explanation", send("Explain match #2"))
+                generate.return_value = json.dumps(assessment("Analyst", 4))
+                self.assertEqual(client.post("/api/profile", data={"roles":"Python engineer"}).status_code, 200)
+                send("Rank jobs for my profile")
+                self.assertEqual(extract.await_count, 1)
+                client.post("/api/profile", data={"roles":"Python engineer"},
+                            files={"resume":("cv.txt", b"New resume")})
+                send("Rank jobs for my profile")
+                self.assertEqual(extract.await_count, 2)
+                self.assertEqual(extract.await_args.args[1], "New resume")
+                self.assertEqual(client.post("/api/chat", json=button).status_code, 409)
+                self.assertEqual(generate.await_count, 4)
+                generate.return_value = json.dumps(explanation)
+                self.assertEqual(send("Why is the first match a fit?")["explanation"], explanation)
+                self.assertEqual(generate.await_count, 5)
                 snapshot.write_text("[]")
                 matches = client.get("/api/state").json()["jobs"]
                 self.assertEqual(matches[0]["assessment"]["overall_score"],80)
