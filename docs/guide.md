@@ -330,6 +330,6 @@ client validation only. Restart both services after updating.
 Scout validates one JSON object per response, allowing an enclosing Markdown
 fence. It checks types, ranges, exact preferred roles and nonempty résumé
 evidence. A failed check gets one corrective retry per scoring attempt.
-For invalid responses that hit the MLX output limit, that retry doubles
-the output budget. Look for `model.finish` and `json.invalid` in Scout.
+Truncated résumé and score retries double the output budget. Explanations
+retry with a shorter 384-token format limited to one entry per list. Look for `model.finish` and `json.invalid` in Scout.
 Only schema-defined field names and diagnostic metadata are logged.

@@ -33,7 +33,7 @@ async function api(path,body){
  const timing=res.headers.get('Server-Timing')?.match(/backend;dur=([0-9.]+)/)
  const trace={backendMs:timing?Number(timing[1]):null,requestId:res.headers.get('X-Request-ID')}
  if(path==='chat')Object.assign(data,trace)
- if(!res.ok)throw Object.assign(Error(typeof data.detail==='string'?data.detail:'Request failed. Please try again.'),trace)
+ if(!res.ok)throw Object.assign(Error(typeof data.detail==='string'?data.detail:'Request failed. Please try again.'),trace,{status:res.status})
  return data
 }
 let state={jobs:[],profile:{}},active,library=false,pending,busy=false
@@ -59,7 +59,11 @@ function showExplanation(host,assessment,detail){
   for(const item of items)list.append(node('li',item))
   host.append(node('b',name),list)
  }
+ appendScores(host,assessment)
+}
+function appendScores(host,assessment,open=false){
  const breakdown=node('details','')
+ breakdown.open=open
  breakdown.append(node('summary','Score breakdown'))
  for(const [key,val] of Object.entries(assessment.scores)){
   const row=node('div',key.replaceAll('_',' '),'rating')
@@ -97,6 +101,7 @@ async function viewDetails(job,button,host){
   host.append(node('small','Took '+duration(performance.now()-started),'duration'))
  }catch(err){
   host.textContent=err.message
+  if(err.status===502)appendScores(host,job.assessment,true)
  }finally{
   clearInterval(clock)
   runningTask=null

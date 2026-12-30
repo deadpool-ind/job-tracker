@@ -56,8 +56,11 @@ BANDS = [(90, "EXCELLENT_MATCH"), (80, "STRONG_MATCH"), (70, "GOOD_MATCH"),
          (60, "STRETCH_OPPORTUNITY"), (40, "LOW_RELEVANCE"), (0, "POOR_MATCH")]
 
 
+DetailText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+
+
 class Requirement(StrictModel):
-    requirement: Text
+    requirement: DetailText
     status: Literal["MET", "NOT_MET", "UNKNOWN"]
 
 
@@ -75,10 +78,19 @@ class Assessment(Ratings):
 
 
 class Explanation(StrictModel):
-    reason: Text
-    strengths: list[Text]
-    skill_gaps: list[Text]
-    mandatory_requirements: list[Requirement]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    strengths: list[DetailText] = Field(max_length=3)
+    skill_gaps: list[DetailText] = Field(max_length=3)
+    mandatory_requirements: list[Requirement] = Field(max_length=4)
+
+    @classmethod
+    def brief_schema(cls):
+        schema = cls.model_json_schema()
+        fields = schema["properties"]
+        fields["reason"]["maxLength"] = 140
+        for key in ("strengths", "skill_gaps", "mandatory_requirements"):
+            fields[key]["maxItems"] = 1
+        return schema
 
 
 def validate_assessment(text, job, roles):

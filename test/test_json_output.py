@@ -52,3 +52,16 @@ class JsonChecks(unittest.IsolatedAsyncioTestCase):
                 await extract_resume(None, "secret-resume")
         self.assertEqual(call.await_count, 2)
         self.assertNotIn("secret", str(logs.output))
+
+    async def test_explanation_truncation_uses_shorter_schema(self):
+        from gemma import ModelText
+        from personalized_agent import checked_json
+        good = dict(reason="Relevant ETL work", strengths=["SQL"], skill_gaps=[], mandatory_requirements=[])
+        with patch("personalized_agent.generate", side_effect=[
+                ModelText('{"reason":"unfinished', "length"), json.dumps(good)]) as generate:
+            result = await checked_json(None, "Explain", Explanation, 768, "explanation")
+        first, retry = generate.await_args_list
+        self.assertEqual(first.kwargs["schema"]["properties"]["strengths"]["maxItems"], 3)
+        self.assertEqual(retry.kwargs["schema"]["properties"]["strengths"]["maxItems"], 1)
+        self.assertEqual(retry.kwargs["max_tokens"], 384)
+        self.assertEqual(result.reason, good["reason"])
